@@ -24,7 +24,7 @@ features, real-time order updates, an audit trail, dark mode, tests, and CI.
 | Frontend + backend | **Next.js 16 (App Router)**, TypeScript | One deployable app instead of three separate services — faster to build correctly and reason about, still cleanly layered (UI in `app/`, data access in `lib/`, API in `app/api/`). |
 | Database | **PostgreSQL** via **Prisma** | Required by the brief. Prisma gives type-safe queries and versioned migrations (`prisma/migrations`). |
 | Hosted Postgres | **Neon** (serverless Postgres) | Free, instant provisioning, same connection string works locally and in production. |
-| AI / OCR | **Google Gemini 2.5 Flash** (multimodal vision, structured JSON output) | Reads both printed and handwritten invoices from a single image/PDF input, and Gemini's `responseSchema` forces valid structured JSON back — no brittle regex/text parsing. Verified against the assessment's sample invoices: near-perfect field and line-item extraction on both a printed multi-line invoice and a genuinely handwritten one. |
+| AI / OCR | **Google Gemini 2.5 Flash** (multimodal vision, structured JSON output) | Reads both printed and handwritten invoices from a single image/PDF input, and Gemini's `responseSchema` forces valid structured JSON back — no brittle regex/text parsing. The model is not trusted on its own: every extraction goes through arithmetic validation (`lib/invoiceChecks.ts`) before a human reviews it (see *Making extraction reliable* below). |
 | File storage | **Vercel Blob** (falls back to local `/public/uploads` if no token is set) | Vercel's serverless filesystem is ephemeral, so uploaded invoice files need object storage in production. |
 | Auth | Custom **JWT (httpOnly cookie) + bcrypt**, via `jose` (Edge-safe) | Full control, no framework magic, works identically in Node route handlers and the Edge-compatible `proxy.ts` route guard. |
 | Real-time | **Pusher Channels** (hosted WebSocket service) | Vercel's serverless functions can't hold a raw WebSocket connection open; Pusher gives the client a real WebSocket while API routes just publish to it over HTTP. |
@@ -68,6 +68,8 @@ lib/
   realtime.ts                 Pusher publish helper (server side)
   useOrdersRealtime.ts          Pusher subscribe hook (client side)
   audit.ts                       Fire-and-forget activity logger
+  invoiceChecks.ts                Pure arithmetic/date validation of extracted invoices, shared by
+                                    the upload API and the review UI, unit tested
   monthRange.ts                   Pure month-boundary helper, shared + unit tested
 components/
   CrudTable.tsx          One reusable list+create+delete component powering every simple CRUD
@@ -77,7 +79,8 @@ components/
 prisma/
   schema.prisma           Full data model
   seed.ts                    Demo users, categories, suppliers, ingredients, a couple of menu items
-lib/__tests__/            Vitest unit tests (permissions, month-range math, food-cost calc)
+lib/__tests__/            Vitest unit tests (invoice validation, Gemini retry/normalization,
+                          permissions, month-range math, food-cost calc, CSV, order status)
 .github/workflows/ci.yml  Typecheck + lint + test + build on push/PR
 proxy.ts                (Next.js 16's renamed `middleware.ts`) — RBAC route guard, runs before every
                           protected page: no session -> redirect to /login; wrong role -> redirect to /dashboard
@@ -116,16 +119,36 @@ See `prisma/schema.prisma`. Highlights:
    (`gemini-2.5-flash`) with a JSON schema (`lib/gemini.ts`) covering vendor, invoice
    number/date, currency, line items, subtotal/tax/total, an `isHandwritten` flag, and a
    self-reported `confidence`. Gemini's structured-output mode guarantees valid JSON back.
-   Nothing is persisted yet at this point.
+   The draft is then validated (`lib/invoiceChecks.ts`) and the confidence shown is capped
+   by what the checks find. Nothing is persisted yet at this point.
 3. **Review** — the extracted draft is fully editable in the UI (every field, every line
-   item) before saving, which matters most for handwritten invoices where the model may
-   misread a digit.
+   item) before saving. Validation problems are listed above the draft, offending rows are
+   highlighted, and the checks re-run live as the reviewer corrects values.
 4. **Confirm** (`POST /api/invoices`) — persists the `Invoice`, its `InvoiceLineItem`s,
    and an `ExpenseRecord` in one call (Prisma nested writes), and writes an audit log entry.
 5. **Expense Register export** (`GET /api/expense-register/export`, also reachable from
    the Expenses page with an optional `?month=YYYY-MM` filter) — streams an `.xlsx` built
    with `exceljs`: date, category, supplier, invoice #, description, amount, source
    (AI Invoice vs Manual), recorded by, with a total row.
+
+### Making extraction reliable
+
+Testing against the sample invoices on repeated runs showed that raw Gemini output is not
+trustworthy on its own: it sometimes dropped line totals and invented prices like `480.01`
+while reporting 98% confidence, read Indian `3/12/26` as 12 March, and failed outright on
+the API's frequent `503 high demand` responses. The module now guards against each:
+
+| Problem | Guard |
+|---|---|
+| Transient API errors (429/5xx) | `withRetry` in `lib/gemini.ts`: exponential backoff with jitter on every Gemini call, then a plain-language error |
+| Dropped totals / invented prices | `propertyOrdering` in the response schema, so the model reads each row left to right (description → qty → rate → amount) instead of alphabetically; `temperature: 0`; float noise rounded to 2 dp |
+| Day/month swaps | Prompt rules for day-first countries, plus the date as printed (`invoiceDateRaw`) so the UI warns when a numeric date could be read either way |
+| Overconfident model | `checkInvoice` verifies qty × rate = amount per line, lines = subtotal, subtotal + tax = total (±1 for round-off); any error caps the displayed confidence at 50% |
+| Supplier billing errors | The prompt forbids "correcting" amounts, so a supplier's arithmetic mistake is kept as written and flagged for the reviewer |
+
+After these changes, the printed sample, the handwritten sample, a printed-form-filled-by-hand
+invoice and a handwritten Indian bill extracted correctly on every run, and a deliberately
+planted line error (20 × 28 written as 580) was kept and flagged.
 
 ## All 5 AI features
 

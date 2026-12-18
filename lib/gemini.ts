@@ -1,29 +1,75 @@
-import { GoogleGenerativeAI, SchemaType, type ResponseSchema } from "@google/generative-ai";
+import {
+  GoogleGenerativeAI,
+  GoogleGenerativeAIFetchError,
+  SchemaType,
+  type GenerativeModel,
+  type ResponseSchema,
+} from "@google/generative-ai";
+import { roundMoney } from "@/lib/invoiceChecks";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY as string);
 
+// Gemini regularly answers 503 "model is experiencing high demand" (and 429/500) under load.
+// These are transient, so every call retries with exponential backoff + jitter before
+// surfacing the error to the user.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const MAX_ATTEMPTS = 4;
+
+export function isRetryableGeminiError(err: unknown): boolean {
+  if (err instanceof GoogleGenerativeAIFetchError) {
+    return err.status === undefined || RETRYABLE_STATUS.has(err.status);
+  }
+  // Network failures (fetch rejects with a TypeError) are worth retrying too.
+  return err instanceof TypeError;
+}
+
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  { attempts = MAX_ATTEMPTS, baseDelayMs = 1000, sleep = (ms: number) => new Promise((r) => setTimeout(r, ms)) } = {}
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (attempt >= attempts || !isRetryableGeminiError(err)) throw err;
+      await sleep(baseDelayMs * 2 ** (attempt - 1) * (0.75 + Math.random() * 0.5));
+    }
+  }
+}
+
+function generate(model: GenerativeModel, request: Parameters<GenerativeModel["generateContent"]>[0]) {
+  return withRetry(() => model.generateContent(request));
+}
+
+// Gemini writes JSON keys in alphabetical order unless told otherwise, which for line items
+// means emitting lineTotal before quantity/unitPrice — in testing that order made it drop
+// line totals and invent prices like 480.01. propertyOrdering (accepted by the API but not
+// yet typed in this SDK version) makes it read each row left to right instead.
+type OrderedSchema = ResponseSchema & { propertyOrdering?: string[] };
+
 // Structured output schema — Gemini is forced to return exactly this shape,
 // so we never have to hand-parse free-text OCR output.
-const invoiceSchema: ResponseSchema = {
+const lineItemSchema: OrderedSchema = {
+  type: SchemaType.OBJECT,
+  properties: {
+    description: { type: SchemaType.STRING },
+    quantity: { type: SchemaType.NUMBER, nullable: true },
+    unitPrice: { type: SchemaType.NUMBER, nullable: true, description: "Rate per unit exactly as printed" },
+    lineTotal: { type: SchemaType.NUMBER, nullable: true, description: "Amount for this row exactly as printed" },
+  },
+  required: ["description", "quantity", "unitPrice", "lineTotal"],
+  propertyOrdering: ["description", "quantity", "unitPrice", "lineTotal"],
+};
+
+const invoiceSchema: OrderedSchema = {
   type: SchemaType.OBJECT,
   properties: {
     vendorName: { type: SchemaType.STRING, description: "Seller / supplier company name" },
     invoiceNumber: { type: SchemaType.STRING, nullable: true },
     invoiceDate: { type: SchemaType.STRING, nullable: true, description: "ISO 8601 date, e.g. 2026-02-20" },
+    invoiceDateRaw: { type: SchemaType.STRING, nullable: true, description: "The invoice date exactly as printed/written, e.g. 3/12/26" },
     currency: { type: SchemaType.STRING, description: "3-letter currency code, best guess, default USD" },
-    lineItems: {
-      type: SchemaType.ARRAY,
-      items: {
-        type: SchemaType.OBJECT,
-        properties: {
-          description: { type: SchemaType.STRING },
-          quantity: { type: SchemaType.NUMBER, nullable: true },
-          unitPrice: { type: SchemaType.NUMBER, nullable: true },
-          lineTotal: { type: SchemaType.NUMBER, nullable: true },
-        },
-        required: ["description"],
-      },
-    },
+    lineItems: { type: SchemaType.ARRAY, items: lineItemSchema },
     subtotal: { type: SchemaType.NUMBER, nullable: true },
     taxAmount: { type: SchemaType.NUMBER, nullable: true },
     totalAmount: { type: SchemaType.NUMBER, nullable: true },
@@ -31,12 +77,17 @@ const invoiceSchema: ResponseSchema = {
     confidence: { type: SchemaType.NUMBER, description: "0-1 self-assessed confidence in the extraction accuracy" },
   },
   required: ["vendorName", "lineItems", "totalAmount", "isHandwritten", "confidence"],
+  propertyOrdering: [
+    "vendorName", "invoiceNumber", "invoiceDateRaw", "invoiceDate", "currency",
+    "lineItems", "subtotal", "taxAmount", "totalAmount", "isHandwritten", "confidence",
+  ],
 };
 
 export type ExtractedInvoice = {
   vendorName: string;
   invoiceNumber: string | null;
   invoiceDate: string | null;
+  invoiceDateRaw: string | null;
   currency: string;
   lineItems: { description: string; quantity: number | null; unitPrice: number | null; lineTotal: number | null }[];
   subtotal: number | null;
@@ -46,17 +97,23 @@ export type ExtractedInvoice = {
   confidence: number;
 };
 
-const EXTRACTION_PROMPT = `You are an accounts-payable clerk extracting structured data from a supplier invoice image or PDF page. The invoice may be printed/typed OR handwritten — read handwriting carefully, character by character, before giving up on a field. Extract:
-- vendor/seller company name
-- invoice number (if present)
-- invoice date (convert to ISO 8601 YYYY-MM-DD)
-- currency (infer from symbols like $, ₹, € if not explicit; default "USD")
+const EXTRACTION_PROMPT = `You are an accounts-payable clerk extracting structured data from a supplier invoice image or PDF page. The invoice may be printed/typed, handwritten, or a printed form filled in by hand — read handwriting carefully, character by character, before giving up on a field. Extract:
+- vendor/seller company name (the supplier, not the "Bill to" customer)
+- invoice number (if present), exactly as printed
+- invoice date: give it exactly as written in invoiceDateRaw, and converted to ISO 8601 YYYY-MM-DD in invoiceDate
+- currency (infer from symbols and context: ₹, Rs, "/-" or a GSTIN mean INR; £ or a UK VAT number mean GBP; € means EUR; $ means USD unless the address says otherwise; default "USD")
 - every line item with description, quantity, unit price, and line total (use null for any sub-field you truly cannot read)
-- subtotal, tax amount, and grand total
+- subtotal, tax amount (sum of all tax lines, e.g. CGST + SGST), and grand total
 - whether the invoice is handwritten
 - your own confidence (0-1) in the overall extraction
 
-Return ONLY the structured data. If a numeric field is illegible or absent, use null rather than guessing wildly.`;
+Date rules: for numeric dates like 03/12/26, decide day-first vs month-first from the invoice's country. India, the UK, Europe, the Middle East, Australia and most of the world write DAY first (03/12/26 = 3 December 2026); only US invoices write month first. Use the supplier address, phone code, tax ID (GSTIN, VAT number) or currency to decide. A two-digit year means 20xx.
+
+Number rules: copy every number exactly as printed — never recalculate or "correct" an amount so that it adds up, because a supplier's arithmetic error is exactly what the reviewer needs to see. Never derive a missing value from the others (do not compute a line total from quantity x price); leave it null. Return plain numbers with at most 2 decimal places and no currency symbols or thousands separators (1,25,000.50 -> 125000.5).
+
+Confidence: 0.95+ only if the invoice is clearly printed and every value was read without doubt; 0.85-0.94 for clear handwriting; lower whenever any value was uncertain.
+
+Return ONLY the structured data. If a numeric field is illegible or absent, use null rather than guessing.`;
 
 export async function extractInvoice(fileBuffer: Buffer, mimeType: string): Promise<ExtractedInvoice> {
   const model = genAI.getGenerativeModel({
@@ -64,16 +121,41 @@ export async function extractInvoice(fileBuffer: Buffer, mimeType: string): Prom
     generationConfig: {
       responseMimeType: "application/json",
       responseSchema: invoiceSchema,
+      // Extraction should be as repeatable as possible; creativity only adds misreads.
+      temperature: 0,
     },
   });
 
-  const result = await model.generateContent([
+  const result = await generate(model, [
     { text: EXTRACTION_PROMPT },
     { inlineData: { data: fileBuffer.toString("base64"), mimeType } },
   ]);
 
-  const text = result.response.text();
-  return JSON.parse(text) as ExtractedInvoice;
+  return normalizeExtraction(JSON.parse(result.response.text()));
+}
+
+// Gemini omits nullable fields instead of sending null, and occasionally returns float noise
+// such as 10.005000000000003, so fill in the gaps and round every amount to 2 decimals.
+export function normalizeExtraction(raw: Partial<ExtractedInvoice>): ExtractedInvoice {
+  const num = (v: unknown) => (typeof v === "number" ? roundMoney(v) : null);
+  return {
+    vendorName: raw.vendorName ?? "",
+    invoiceNumber: raw.invoiceNumber ?? null,
+    invoiceDate: raw.invoiceDate ?? null,
+    invoiceDateRaw: raw.invoiceDateRaw ?? null,
+    currency: raw.currency || "USD",
+    lineItems: (raw.lineItems ?? []).map((li) => ({
+      description: li.description ?? "",
+      quantity: typeof li.quantity === "number" ? li.quantity : null,
+      unitPrice: num(li.unitPrice),
+      lineTotal: num(li.lineTotal),
+    })),
+    subtotal: num(raw.subtotal),
+    taxAmount: num(raw.taxAmount),
+    totalAmount: num(raw.totalAmount),
+    isHandwritten: raw.isHandwritten ?? false,
+    confidence: typeof raw.confidence === "number" ? raw.confidence : 0,
+  };
 }
 
 // --- AI feature #2: menu pricing suggestion --------------------------------
@@ -113,7 +195,7 @@ Computed total food cost per serving: ${foodCost.toFixed(2)}.
 
 Standard restaurant industry practice targets a food cost of roughly 28-35% of menu price. Suggest an optimal menu price, restate the food cost, compute the resulting margin percent, and give a one to two sentence rationale a restaurant owner would understand.`;
 
-  const result = await model.generateContent(prompt);
+  const result = await generate(model, prompt);
   return JSON.parse(result.response.text()) as PricingSuggestion;
 }
 
@@ -181,7 +263,7 @@ ${input.ingredients.map((i) => `- ${i.name}: unit=${i.unit}, currentStock=${i.cu
 
 Give a short overall summary too.`;
 
-  const result = await model.generateContent(prompt);
+  const result = await generate(model, prompt);
   return JSON.parse(result.response.text()) as ShortageAnalysis;
 }
 
@@ -220,7 +302,7 @@ Ingredients: ${input.ingredients.map((i) => `${i.quantity} ${i.unit} ${i.name}`)
 
 Classify complexity and give a one-sentence reasoning.`;
 
-  const result = await model.generateContent(prompt);
+  const result = await generate(model, prompt);
   return JSON.parse(result.response.text()) as PrepTimeEstimate;
 }
 
@@ -269,6 +351,6 @@ ${input.wasteLogs.map((w) => `- ${w.ingredientName}: ${w.quantity} ${w.unit} @ $
 
 Give a short overall summary too.`;
 
-  const result = await model.generateContent(prompt);
+  const result = await generate(model, prompt);
   return JSON.parse(result.response.text()) as WasteAnalysis;
 }

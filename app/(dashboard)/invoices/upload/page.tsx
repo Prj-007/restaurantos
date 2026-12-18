@@ -2,12 +2,14 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import { adjustedConfidence, checkInvoice } from "@/lib/invoiceChecks";
 
 type LineItem = { description: string; quantity: number | null; unitPrice: number | null; lineTotal: number | null };
 type Extraction = {
   vendorName: string;
   invoiceNumber: string | null;
   invoiceDate: string | null;
+  invoiceDateRaw: string | null;
   currency: string;
   lineItems: LineItem[];
   subtotal: number | null;
@@ -15,6 +17,7 @@ type Extraction = {
   totalAmount: number | null;
   isHandwritten: boolean;
   confidence: number;
+  modelConfidence: number;
 };
 type DraftResult = { fileName: string; fileUrl: string | null; extraction: Extraction | null; error: string | null };
 type Supplier = { id: string; name: string };
@@ -92,7 +95,7 @@ export default function InvoiceUploadPage() {
         taxAmount: draft.extraction.taxAmount,
         totalAmount: draft.extraction.totalAmount,
         isHandwritten: draft.extraction.isHandwritten,
-        confidence: draft.extraction.confidence,
+        confidence: adjustedConfidence(draft.extraction.modelConfidence, checkInvoice(draft.extraction)),
         lineItems: draft.extraction.lineItems,
         rawExtraction: draft.extraction,
       }),
@@ -132,22 +135,49 @@ export default function InvoiceUploadPage() {
           <div key={idx} className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">{draft.fileName}</p>
-              {draft.extraction && (
+              {draft.extraction && (() => {
+                const issues = checkInvoice(draft.extraction);
+                const confidence = adjustedConfidence(draft.extraction.modelConfidence, issues);
+                return (
                 <div className="flex items-center gap-2 text-xs">
                   {draft.extraction.isHandwritten && (
                     <span className="rounded-full bg-purple-100 px-2 py-0.5 font-medium text-purple-700">Handwritten</span>
                   )}
-                  <span className="rounded-full bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 font-medium text-zinc-600 dark:text-zinc-400">
-                    Confidence {Math.round(draft.extraction.confidence * 100)}%
+                  <span
+                    title={`Model reported ${Math.round(draft.extraction.modelConfidence * 100)}%; capped by the arithmetic checks`}
+                    className={`rounded-full px-2 py-0.5 font-medium ${
+                      confidence >= 0.85
+                        ? "bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300"
+                        : confidence >= 0.6
+                          ? "bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
+                          : "bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
+                    }`}
+                  >
+                    Confidence {Math.round(confidence * 100)}%
                   </span>
                 </div>
-              )}
+                );
+              })()}
             </div>
 
             {draft.error && <p className="mt-2 text-sm text-red-600">Extraction failed: {draft.error}</p>}
 
-            {draft.extraction && (
+            {draft.extraction && (() => {
+              const issues = checkInvoice(draft.extraction);
+              const badLines = new Set(issues.filter((i) => i.line != null && i.severity === "error").map((i) => i.line));
+              return (
               <div className="mt-3">
+                {issues.length > 0 && (
+                  <ul className="mb-3 space-y-1 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+                    <li className="font-medium">Check before saving:</li>
+                    {issues.map((issue, k) => (
+                      <li key={k}>
+                        {issue.severity === "error" ? "⚠ " : "• "}
+                        {issue.message}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div>
                     <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">Vendor</label>
@@ -195,7 +225,10 @@ export default function InvoiceUploadPage() {
                   </thead>
                   <tbody>
                     {draft.extraction.lineItems.map((li, itemIdx) => (
-                      <tr key={itemIdx} className="border-t border-zinc-100 dark:border-zinc-800">
+                      <tr
+                        key={itemIdx}
+                        className={`border-t border-zinc-100 dark:border-zinc-800 ${badLines.has(itemIdx) ? "bg-amber-50 dark:bg-amber-950/40" : ""}`}
+                      >
                         <td className="py-1 pr-2">
                           <input
                             value={li.description}
@@ -207,7 +240,7 @@ export default function InvoiceUploadPage() {
                           <input
                             type="number"
                             value={li.quantity ?? ""}
-                            onChange={(e) => updateLineItem(idx, itemIdx, { quantity: Number(e.target.value) })}
+                            onChange={(e) => updateLineItem(idx, itemIdx, { quantity: e.target.value === "" ? null : Number(e.target.value) })}
                             className="w-full rounded border border-zinc-200 dark:border-zinc-800 px-1.5 py-0.5"
                           />
                         </td>
@@ -215,7 +248,7 @@ export default function InvoiceUploadPage() {
                           <input
                             type="number"
                             value={li.unitPrice ?? ""}
-                            onChange={(e) => updateLineItem(idx, itemIdx, { unitPrice: Number(e.target.value) })}
+                            onChange={(e) => updateLineItem(idx, itemIdx, { unitPrice: e.target.value === "" ? null : Number(e.target.value) })}
                             className="w-full rounded border border-zinc-200 dark:border-zinc-800 px-1.5 py-0.5"
                           />
                         </td>
@@ -223,7 +256,7 @@ export default function InvoiceUploadPage() {
                           <input
                             type="number"
                             value={li.lineTotal ?? ""}
-                            onChange={(e) => updateLineItem(idx, itemIdx, { lineTotal: Number(e.target.value) })}
+                            onChange={(e) => updateLineItem(idx, itemIdx, { lineTotal: e.target.value === "" ? null : Number(e.target.value) })}
                             className="w-full rounded border border-zinc-200 dark:border-zinc-800 px-1.5 py-0.5"
                           />
                         </td>
@@ -238,7 +271,7 @@ export default function InvoiceUploadPage() {
                     <input
                       type="number"
                       value={draft.extraction.subtotal ?? ""}
-                      onChange={(e) => updateField(idx, { subtotal: Number(e.target.value) })}
+                      onChange={(e) => updateField(idx, { subtotal: e.target.value === "" ? null : Number(e.target.value) })}
                       className="mt-1 w-full rounded-md border border-zinc-300 dark:border-zinc-700 px-2 py-1"
                     />
                   </div>
@@ -247,7 +280,7 @@ export default function InvoiceUploadPage() {
                     <input
                       type="number"
                       value={draft.extraction.taxAmount ?? ""}
-                      onChange={(e) => updateField(idx, { taxAmount: Number(e.target.value) })}
+                      onChange={(e) => updateField(idx, { taxAmount: e.target.value === "" ? null : Number(e.target.value) })}
                       className="mt-1 w-full rounded-md border border-zinc-300 dark:border-zinc-700 px-2 py-1"
                     />
                   </div>
@@ -256,7 +289,7 @@ export default function InvoiceUploadPage() {
                     <input
                       type="number"
                       value={draft.extraction.totalAmount ?? ""}
-                      onChange={(e) => updateField(idx, { totalAmount: Number(e.target.value) })}
+                      onChange={(e) => updateField(idx, { totalAmount: e.target.value === "" ? null : Number(e.target.value) })}
                       className="mt-1 w-full rounded-md border border-zinc-300 dark:border-zinc-700 px-2 py-1 font-semibold"
                     />
                   </div>
@@ -309,7 +342,8 @@ export default function InvoiceUploadPage() {
                   )}
                 </div>
               </div>
-            )}
+              );
+            })()}
           </div>
         ))}
       </div>
