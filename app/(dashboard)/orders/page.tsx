@@ -26,6 +26,14 @@ function paidTotal(order: Order) {
   return order.payments.reduce((sum, p) => sum + p.amount, 0);
 }
 
+function fetchOrdersData(): Promise<[Order[], Table[], MenuItem[]]> {
+  return Promise.all([
+    fetch("/api/orders").then((r) => r.json()),
+    fetch("/api/tables").then((r) => r.json()),
+    fetch("/api/menu-items").then((r) => r.json()),
+  ]);
+}
+
 export default function OrdersPage() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [tables, setTables] = useState<Table[]>([]);
@@ -37,22 +45,24 @@ export default function OrdersPage() {
   const [customAmount, setCustomAmount] = useState<Record<string, string>>({});
   const [customMethod, setCustomMethod] = useState<Record<string, string>>({});
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    const [o, t, m] = await Promise.all([
-      fetch("/api/orders").then((r) => r.json()),
-      fetch("/api/tables").then((r) => r.json()),
-      fetch("/api/menu-items").then((r) => r.json()),
-    ]);
+  const apply = useCallback(([o, t, m]: [Order[], Table[], MenuItem[]]) => {
     setOrders(o);
     setTables(t);
     setMenuItems(m);
     setLoading(false);
   }, []);
 
+  const load = useCallback(() => fetchOrdersData().then(apply), [apply]);
+
   useEffect(() => {
-    load();
-  }, [load]);
+    let ignore = false;
+    fetchOrdersData().then((data) => {
+      if (!ignore) apply(data);
+    });
+    return () => {
+      ignore = true;
+    };
+  }, [apply]);
 
   // Live updates: whenever any user creates an order, advances an item, or
   // records a payment, every open Orders page (e.g. a kitchen display)

@@ -14,6 +14,11 @@ type ExpenseRecord = {
 };
 type Category = { id: string; name: string };
 
+async function fetchRecords(month: string): Promise<ExpenseRecord[]> {
+  const res = await fetch(month ? `/api/expense-records?month=${month}` : "/api/expense-records");
+  return res.ok ? res.json() : [];
+}
+
 export default function ExpensesPage() {
   const [records, setRecords] = useState<ExpenseRecord[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -25,10 +30,7 @@ export default function ExpensesPage() {
   const [importResult, setImportResult] = useState<{ imported: number; skipped: number; errors: { row: number; reason: string }[] } | null>(null);
 
   async function load() {
-    setLoading(true);
-    const url = month ? `/api/expense-records?month=${month}` : "/api/expense-records";
-    const res = await fetch(url);
-    setRecords(res.ok ? await res.json() : []);
+    setRecords(await fetchRecords(month));
     setLoading(false);
   }
 
@@ -37,8 +39,16 @@ export default function ExpensesPage() {
   }, []);
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // `ignore` drops a slow response for a month the user has already switched away from.
+    let ignore = false;
+    fetchRecords(month).then((data) => {
+      if (ignore) return;
+      setRecords(data);
+      setLoading(false);
+    });
+    return () => {
+      ignore = true;
+    };
   }, [month]);
 
   async function handleCreate(e: React.FormEvent) {
@@ -78,7 +88,7 @@ export default function ExpensesPage() {
           <p className="text-sm text-zinc-500 dark:text-zinc-400">Monthly expense tracking, combining AI-processed invoices and manual entries.</p>
         </div>
         <div className="flex items-center gap-2">
-          <input type="month" value={month} onChange={(e) => setMonth(e.target.value)} className="rounded-md border border-zinc-300 dark:border-zinc-700 px-2 py-1.5 text-sm" />
+          <input type="month" value={month} onChange={(e) => { setLoading(true); setMonth(e.target.value); }} className="rounded-md border border-zinc-300 dark:border-zinc-700 px-2 py-1.5 text-sm" />
           <a href={`/api/expense-register/export${month ? `?month=${month}` : ""}`} className="rounded-md border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800">
             Export .xlsx
           </a>

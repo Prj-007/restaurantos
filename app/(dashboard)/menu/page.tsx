@@ -15,6 +15,11 @@ type MenuItem = {
 type PriceSuggestion = { suggestedPrice: number; estimatedFoodCost: number; estimatedMarginPercent: number; rationale: string };
 type PrepTimeEstimate = { estimatedMinutes: number; complexity: "simple" | "moderate" | "complex"; reasoning: string };
 
+async function fetchMenuData(): Promise<[MenuItem[], Ingredient[]]> {
+  const [itemsRes, ingredientsRes] = await Promise.all([fetch("/api/menu-items"), fetch("/api/ingredients")]);
+  return [itemsRes.ok ? await itemsRes.json() : [], ingredientsRes.ok ? await ingredientsRes.json() : []];
+}
+
 export default function MenuPage() {
   const [items, setItems] = useState<MenuItem[]>([]);
   const [allIngredients, setAllIngredients] = useState<Ingredient[]>([]);
@@ -27,15 +32,23 @@ export default function MenuPage() {
   const [recipeForm, setRecipeForm] = useState({ ingredientId: "", quantity: "" });
 
   async function load() {
-    setLoading(true);
-    const [itemsRes, ingredientsRes] = await Promise.all([fetch("/api/menu-items"), fetch("/api/ingredients")]);
-    setItems(itemsRes.ok ? await itemsRes.json() : []);
-    setAllIngredients(ingredientsRes.ok ? await ingredientsRes.json() : []);
+    const [menuItems, ingredients] = await fetchMenuData();
+    setItems(menuItems);
+    setAllIngredients(ingredients);
     setLoading(false);
   }
 
   useEffect(() => {
-    load();
+    let ignore = false;
+    fetchMenuData().then(([menuItems, ingredients]) => {
+      if (ignore) return;
+      setItems(menuItems);
+      setAllIngredients(ingredients);
+      setLoading(false);
+    });
+    return () => {
+      ignore = true;
+    };
   }, []);
 
   async function handleCreate(e: React.FormEvent) {

@@ -20,6 +20,11 @@ export type CrudColumn = {
 // module (Suppliers, Expense Categories, Menu, Ingredients, Staff, Tables).
 // Keeping every module on the same shape keeps the codebase easy to explain:
 // there is exactly one CRUD pattern, not five slightly different ones.
+async function fetchRows(endpoint: string): Promise<Record<string, unknown>[]> {
+  const res = await fetch(endpoint);
+  return res.ok ? res.json() : [];
+}
+
 export default function CrudTable({
   title,
   endpoint,
@@ -40,15 +45,21 @@ export default function CrudTable({
   const [error, setError] = useState<string | null>(null);
 
   async function load() {
-    setLoading(true);
-    const res = await fetch(endpoint);
-    setRows(res.ok ? await res.json() : []);
+    setRows(await fetchRows(endpoint));
     setLoading(false);
   }
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // `ignore` drops a response that arrives after the endpoint changed or the table unmounted.
+    let ignore = false;
+    fetchRows(endpoint).then((data) => {
+      if (ignore) return;
+      setRows(data);
+      setLoading(false);
+    });
+    return () => {
+      ignore = true;
+    };
   }, [endpoint]);
 
   async function handleCreate(e: React.FormEvent) {
